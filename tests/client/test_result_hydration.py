@@ -351,6 +351,25 @@ class TestStructuredResultHydration:
         assert result.structured_content == {"pkg": {"module": {}}}
         assert result.data == {"pkg": {"module": {}}}
 
+    async def test_nullable_recursive_map_accepts_null_child(self):
+        mcp = FastMCP()
+        payload = {"child": None}
+
+        @mcp.tool(
+            output_schema={
+                "type": ["object", "null"],
+                "additionalProperties": {"$ref": "#"},
+            }
+        )
+        def tree() -> ToolResult:
+            return ToolResult(content=[], structured_content=payload)
+
+        async with Client(mcp) as client:
+            result = await client.call_tool("tree")
+
+        assert result.structured_content == payload
+        assert result.data == payload
+
 
 class TestWrappedResultKeepsDefs:
     """A non-object return is wrapped as `{"result": ...}` and its `$defs`

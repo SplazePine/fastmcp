@@ -363,6 +363,78 @@ async def test_client_hydrates_recursive_model_and_list_results() -> None:
     assert nested.data == [[[]]]
 
 
+class MapNode(BaseModel):
+    children: dict[str, MapNode | MapBranch] = {}
+
+
+class MapBranch(BaseModel):
+    children: dict[str, MapNode | MapBranch] = {}
+
+
+class MapResponse(BaseModel):
+    node: MapNode
+
+
+MapNode.model_rebuild()
+MapBranch.model_rebuild()
+MapResponse.model_rebuild()
+
+
+def test_mutually_recursive_models_with_dict_children_validate() -> None:
+    generated = json_schema_to_type(MapResponse.model_json_schema())
+    result = TypeAdapter[Any](generated).validate_python(
+        {"node": {"children": {"a": {"children": {}}}}}
+    )
+    assert result.node.children["a"].children == {}
+
+
+async def test_client_hydrates_mutually_recursive_models_with_dict_children() -> None:
+    server = FastMCP()
+    payload = {"node": {"children": {"a": {"children": {}}}}}
+
+    @server.tool(output_schema=MapResponse.model_json_schema())
+    def graph() -> ToolResult:
+        return ToolResult(content=[], structured_content=payload)
+
+    async with Client(server) as client:
+        result = await client.call_tool("graph", {})
+
+    assert result.data is not None
+    assert result.data.node.children["a"].children == {}
+
+
+def test_nullable_recursive_map_root_reference_accepts_null() -> None:
+    generated = json_schema_to_type(
+        {"type": ["object", "null"], "additionalProperties": {"$ref": "#"}}
+    )
+    adapter = TypeAdapter[Any](generated)
+    assert adapter.validate_python(None) is None
+    assert adapter.validate_python({"child": None}) == {"child": None}
+    assert adapter.validate_python({"child": {"grandchild": None}}) == {
+        "child": {"grandchild": None}
+    }
+
+
+async def test_client_hydrates_nullable_recursive_map_with_null_child() -> None:
+    server = FastMCP()
+    payload = {"child": None}
+
+    @server.tool(
+        output_schema={
+            "type": ["object", "null"],
+            "additionalProperties": {"$ref": "#"},
+        }
+    )
+    def tree() -> ToolResult:
+        return ToolResult(content=[], structured_content=payload)
+
+    async with Client(server) as client:
+        result = await client.call_tool("tree", {})
+
+    assert result.structured_content == payload
+    assert result.data == payload
+
+
 async def test_client_hydrates_explicit_recursive_dict_output_schema() -> None:
     server = FastMCP()
     payload = {"pkg": {"module": {}}}

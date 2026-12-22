@@ -81,6 +81,7 @@ from typing import (
     Union,
     cast,
     get_args,
+    get_origin,
     get_type_hints,
     overload,
 )
@@ -312,9 +313,13 @@ class _Conversion:
         uses a generated name that only `_resolve_recursive_types` binds.
         """
         if self.root_class_name is None:
-            if self.enclosing_class is None:
-                return Any
-            return self.reference(self.enclosing_class)
+            if self.enclosing_class is not None:
+                return self.reference(self.enclosing_class)
+            # A non-class root (a map, union, or `$ref`) is still the target of
+            # `"$ref": "#"`. Bind to that complete root, including alternatives
+            # such as null, rather than collapsing the reference to `Any`.
+            self.root_reference_name = f"_FastMCPRoot_{self.root_hash}"
+            return ForwardRef(self.root_reference_name)
         self.root_reference_name = f"_FastMCPRoot_{self.root_hash}"
         return ForwardRef(self.root_reference_name)
 
@@ -471,7 +476,18 @@ def _convert_normalized(schema: dict[str, Any], name: str | None) -> type:
             if name:
                 schema = {**schema, "title": name}
             result = _schema_to_type(schema, schemas=schema)
-        _resolve_recursive_types(conversion)
+        if (
+            conversion.root_reference_name is not None
+            and conversion.root_class_name is None
+            and not isinstance(result, TypeAliasType)
+        ):
+            # `"$ref": "#"` named this root before its type existed. Wrap the
+            # finished type so that generated name resolves to the complete root.
+            result = TypeAliasType(
+                conversion.root_reference_name,  # ty: ignore[invalid-type-alias-type]
+                result,
+            )
+        result = _resolve_recursive_types(conversion, result)
         # Publish only complete graphs: another conversion must not reuse a
         # class whose recursive fields still depend on this conversion's namespace.
         # Recursive dict aliases stay conversion-local; their ForwardRefs bind
@@ -479,7 +495,7 @@ def _convert_normalized(schema: dict[str, Any], name: str | None) -> type:
         for key, cls in conversion.classes.items():
             if isinstance(cls, type):
                 _classes.put(key, cls, conversion.root_size)
-        return result  # type: ignore[return-value]  # ty:ignore[invalid-explicit-return]
+        return result  # type: ignore[return-value]
     finally:
         _conversion.reset(token)
 
@@ -511,7 +527,76 @@ def _root_class_name(schema: Mapping[str, Any], name: str | None) -> str | None:
     return _sanitize_name(name or _schema_title(schema, "Root"))
 
 
-def _resolve_recursive_types(conversion: _Conversion) -> None:
+def _evaluate_annotation(annotation: Any, namespace: dict[str, Any]) -> Any:
+    """Resolve ForwardRefs in `annotation` against the conversion namespace."""
+    holder = make_dataclass("_FastMCPEval", [("value", annotation)])
+    return get_type_hints(holder, localns=namespace, include_extras=True)["value"]
+
+
+def _substitute_types(tp: Any, replacements: Mapping[Any, Any]) -> Any:
+    """Replace resolved type aliases inside a converted annotation."""
+    replacement = replacements.get(tp)
+    if replacement is not None:
+        return replacement
+    origin = get_origin(tp)
+    args = get_args(tp)
+    if origin is None or not args:
+        return tp
+    new_args = tuple(_substitute_types(arg, replacements) for arg in args)
+    if new_args == args:
+        return tp
+    if origin is Union:
+        rebuilt = new_args[0]
+        for arg in new_args[1:]:
+            rebuilt |= arg
+        return rebuilt
+    if origin is Annotated:
+        return Annotated[new_args]  # type: ignore[valid-type]
+    try:
+        return origin[new_args]
+    except TypeError:
+        return tp
+
+
+def _resolve_aliases(
+    conversion: _Conversion, namespace: dict[str, Any], root_type: Any
+) -> tuple[Any, dict[Any, Any]]:
+    """Rebuild recursive map aliases so nested class references resolve."""
+    replacements: dict[Any, Any] = {}
+    aliases = [
+        value
+        for value in conversion.classes.values()
+        if isinstance(value, TypeAliasType)
+    ]
+    if isinstance(root_type, TypeAliasType):
+        aliases.append(root_type)
+    for alias in aliases:
+        resolved_value = _evaluate_annotation(alias.__value__, namespace)
+        if resolved_value == alias.__value__:
+            namespace[alias.__name__] = alias
+            continue
+        resolved_alias = TypeAliasType(
+            alias.__name__,  # ty: ignore[invalid-type-alias-type]
+            resolved_value,
+        )
+        replacements[alias] = resolved_alias
+        namespace[alias.__name__] = resolved_alias
+    if replacements:
+        for key, value in list(conversion.classes.items()):
+            conversion.classes[key] = replacements.get(value, value)
+        for name, key in conversion.recursive_refs.items():
+            namespace[name] = conversion.classes.get(key, namespace.get(name, Any))
+        if conversion.root_reference_name is not None:
+            namespace[conversion.root_reference_name] = replacements.get(
+                namespace.get(conversion.root_reference_name),
+                namespace.get(conversion.root_reference_name, root_type),
+            )
+        root_type = replacements.get(root_type, root_type)
+        root_type = _substitute_types(root_type, replacements)
+    return root_type, replacements
+
+
+def _resolve_recursive_types(conversion: _Conversion, root_type: Any) -> Any:
     """Bind recursive fields after every class in the conversion has been built."""
     # A reference whose schema did not convert to a class accepts any value.
     namespace: dict[str, Any] = {
@@ -519,23 +604,40 @@ def _resolve_recursive_types(conversion: _Conversion) -> None:
         for name, key in conversion.recursive_refs.items()
     }
     if conversion.root_reference_name is not None:
-        namespace[conversion.root_reference_name] = next(
-            (
-                cls
-                for cls in conversion.classes.values()
-                if isinstance(cls, type) and cls.__name__ == conversion.root_class_name
-            ),
-            Any,
-        )
+        if conversion.root_class_name is None:
+            namespace[conversion.root_reference_name] = root_type
+        else:
+            namespace[conversion.root_reference_name] = next(
+                (
+                    cls
+                    for cls in conversion.classes.values()
+                    if isinstance(cls, type)
+                    and cls.__name__ == conversion.root_class_name
+                ),
+                Any,
+            )
+    replacements: dict[Any, Any] = {}
+    if namespace:
+        root_type, replacements = _resolve_aliases(conversion, namespace, root_type)
     if not namespace and not conversion.unchecked_defaults:
-        return
+        return root_type
     for cls in conversion.classes.values():
         if namespace and isinstance(cls, type) and is_dataclass(cls):
             hints = get_type_hints(cls, localns=namespace, include_extras=True)
+            if replacements:
+                hints = {
+                    name: _substitute_types(hint, replacements)
+                    for name, hint in hints.items()
+                }
             cls.__annotations__.update(hints)
             for dataclass_field in fields(cls):
                 dataclass_field.type = hints[dataclass_field.name]
     for cls in conversion.classes.values():
+        if replacements and isinstance(cls, type) and issubclass(cls, BaseModel):
+            for field_info in cls.model_fields.values():
+                field_info.annotation = _substitute_types(
+                    field_info.annotation, replacements
+                )
         if namespace and isinstance(cls, type) and issubclass(cls, BaseModel):
             cls.model_rebuild(force=True, _types_namespace=namespace)
     rechecked: set[type[BaseModel]] = set()
@@ -564,6 +666,7 @@ def _resolve_recursive_types(conversion: _Conversion) -> None:
             )
     for model in rechecked:
         model.model_rebuild(force=True, _types_namespace=namespace)
+    return root_type
 
 
 def _default_is_valid(
@@ -1160,8 +1263,6 @@ def _dict_schema_to_type(
         return conversion.reference(cache_key)
 
     conversion.building.add(cache_key)
-    enclosing_class = conversion.enclosing_class
-    conversion.enclosing_class = cache_key
     try:
         value_type = _schema_to_type(additional_props, schemas, resolving_refs)
         result: Any = dict[str, value_type]  # ty:ignore[invalid-type-form]
@@ -1180,7 +1281,6 @@ def _dict_schema_to_type(
             conversion.classes[cache_key] = result
         return result
     finally:
-        conversion.enclosing_class = enclosing_class
         conversion.building.discard(cache_key)
 
 
